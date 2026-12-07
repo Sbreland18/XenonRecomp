@@ -742,6 +742,26 @@ bool Recompiler::Recompile(
         println("\tif (!{}.eq) return;", cr(insn.operands[0]));
         break;
 
+    // Summary-overflow / unordered branches (BO=01100/00100, BI=4*crf+3).
+    // CR[so] is the SO bit for integer compares (copied from XER[SO]) and the
+    // unordered (NaN) bit for fcmpu/fcmpo; vcmp*. sets CR6[3] to 0. All of these
+    // are already maintained through PPCCRRegister::so/un.
+    case PPC_INST_BSO:
+        printConditionalBranch(false, "so");
+        break;
+
+    case PPC_INST_BSOLR:
+        println("\tif ({}.so) return;", cr(insn.operands[0]));
+        break;
+
+    case PPC_INST_BNS:
+        printConditionalBranch(true, "so");
+        break;
+
+    case PPC_INST_BNSLR:
+        println("\tif (!{}.so) return;", cr(insn.operands[0]));
+        break;
+
     case PPC_INST_CCTPL:
         // no op
         break;
