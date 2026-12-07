@@ -183,6 +183,10 @@ void Recompiler::Analyse()
         fn.BeginAddress = ByteSwap(fn.BeginAddress);
         fn.Data = ByteSwap(fn.Data);
 
+        // Some titles pad .pdata with all-zero entries; they are not functions.
+        if (fn.BeginAddress == 0)
+            continue;
+
         if (image.symbols.find(fn.BeginAddress) == image.symbols.end())
         {
             auto& f = functions.emplace_back();
