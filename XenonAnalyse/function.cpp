@@ -38,7 +38,7 @@ size_t Function::SearchBlock(size_t address) const
     return -1;
 }
 
-Function Function::Analyze(const void* code, size_t size, size_t base)
+Function Function::Analyze(const void* code, size_t size, size_t base, const JumpTableMap* jumpTables)
 {
     Function fn{ base, 0 };
 
@@ -182,6 +182,42 @@ Function Function::Analyze(const void* code, size_t size, size_t base)
                 {
                     // 5th bit of BO tells cpu to ignore the counter, which is a blr/bctr otherwise it's conditional
                     const bool conditional = !(PPC_BO(instruction) & 0x10);
+
+                    // bctr dispatching a known jump table: continue at each case label
+                    // that lies inside the analyzed range.
+                    if (!conditional && xop == 528 && jumpTables != nullptr)
+                    {
+                        auto table = jumpTables->find(addr);
+                        if (table != jumpTables->end())
+                        {
+                            // The table data often sits inline right after the bctr, before
+                            // the first case block. Cover it with a data-only block (not
+                            // traversed) so the discontinuity pass below keeps the case blocks.
+                            size_t firstLabel = SIZE_MAX;
+                            for (const uint32_t label : table->second)
+                            {
+                                if (label > addr && label < base + size)
+                                    firstLabel = std::min<size_t>(firstLabel, label);
+                            }
+
+                            if (firstLabel != SIZE_MAX && firstLabel > addr + 4 && fn.SearchBlock(addr + 4) == -1)
+                                blocks.emplace_back(addr + 4 - base, firstLabel - (addr + 4));
+
+                            for (const uint32_t label : table->second)
+                            {
+                                if (label < base || label >= base + size || (label & 3) != 0)
+                                    continue;
+
+                                if (fn.SearchBlock(label) == -1)
+                                {
+                                    blocks.emplace_back(label - base, 0);
+                                    DEBUG(blocks.back().parent = blockBase);
+                                    blockStack.emplace_back(blocks.size() - 1);
+                                }
+                            }
+                        }
+                    }
+
                     if (conditional)
                     {
                         // right block's just going to return

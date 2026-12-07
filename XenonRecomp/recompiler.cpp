@@ -95,6 +95,27 @@ bool Recompiler::LoadConfig(const std::string_view& configFilePath)
 
 void Recompiler::Analyse()
 {
+    // Map each configured jump table to the bctr that dispatches it (the first bctr
+    // at or after the table's base, the same rule Recompile uses), so the function
+    // analyzer can follow the case labels instead of stopping at the bctr.
+    Function::JumpTableMap jumpTables;
+    for (const auto& [tableBase, table] : config.switchTables)
+    {
+        for (size_t i = 0; i < 64; i++)
+        {
+            const size_t addr = tableBase + i * 4;
+            const auto* word = reinterpret_cast<const uint32_t*>(image.Find(addr));
+            if (word == nullptr)
+                break;
+
+            if (ByteSwap(*word) == 0x4E800420) // bctr
+            {
+                jumpTables.emplace(addr, table.labels);
+                break;
+            }
+        }
+    }
+
     for (size_t i = 14; i < 128; i++)
     {
         if (i < 32)
@@ -217,7 +238,7 @@ void Recompiler::Analyse()
                 if (address >= section.base && address < section.base + section.size && image.symbols.find(address) == image.symbols.end())
                 {
                     auto data = section.data + address - section.base;
-                    auto& fn = functions.emplace_back(Function::Analyze(data, section.base + section.size - address, address));
+                    auto& fn = functions.emplace_back(Function::Analyze(data, section.base + section.size - address, address, &jumpTables));
                     image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
                 }
             }
@@ -246,7 +267,7 @@ void Recompiler::Analyse()
             }
             else
             {
-                auto& fn = functions.emplace_back(Function::Analyze(data, dataEnd - data, base));
+                auto& fn = functions.emplace_back(Function::Analyze(data, dataEnd - data, base, &jumpTables));
                 image.symbols.emplace(fmt::format("sub_{:X}", fn.base), fn.base, fn.size, Symbol_Function);
 
                 base += fn.size;

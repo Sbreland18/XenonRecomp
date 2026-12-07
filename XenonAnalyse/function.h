@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _DEBUG
@@ -47,5 +49,9 @@ struct Function
     }
     
     size_t SearchBlock(size_t address) const;
-    static Function Analyze(const void* code, size_t size, size_t base);
+    // jumpTables (optional): bctr address -> case label addresses. When given, a bctr
+    // that dispatches a known jump table continues analysis at every in-range label
+    // instead of ending the block, so the function's size covers its case blocks.
+    using JumpTableMap = std::unordered_map<size_t, std::vector<uint32_t>>;
+    static Function Analyze(const void* code, size_t size, size_t base, const JumpTableMap* jumpTables = nullptr);
 };
