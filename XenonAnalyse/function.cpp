@@ -180,8 +180,11 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
                 }
                 else if (op == PPC_OP_CTR)
                 {
-                    // 5th bit of BO tells cpu to ignore the counter, which is a blr/bctr otherwise it's conditional
-                    const bool conditional = !(PPC_BO(instruction) & 0x10);
+                    // BO 0x10 ignores the condition bit and BO 0x04 ignores (does not decrement)
+                    // the counter: only with both set is it an unconditional blr/bctr. Checking
+                    // 0x10 alone took bdzlr/bdnzlr (BO 0x12/0x10/0x1A/0x18) for a plain blr and
+                    // ended the function there, dropping the code after it.
+                    const bool conditional = (PPC_BO(instruction) & 0x14) != 0x14;
 
                     // bctr dispatching a known jump table: continue at each case label
                     // that lies inside the analyzed range.
