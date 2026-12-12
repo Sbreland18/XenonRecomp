@@ -693,6 +693,15 @@ bool Recompiler::Recompile(
         println("\tif ({}.u32 != 0 && !{}.eq) goto loc_{:X};", ctr(), cr(insn.operands[0] / 4), insn.operands[1]);
         break;
 
+    case PPC_INST_BDNZT:
+    {
+        // Decrement CTR; branch if CTR != 0 and CR bit BI is set (BI % 4: lt, gt, eq, so).
+        static constexpr const char* kCrBits[] = { "lt", "gt", "eq", "so" };
+        println("\t--{}.u64;", ctr());
+        println("\tif ({}.u32 != 0 && {}.{}) goto loc_{:X};", ctr(), cr(insn.operands[0] / 4), kCrBits[insn.operands[0] % 4], insn.operands[1]);
+        break;
+    }
+
     case PPC_INST_BEQ:
         printConditionalBranch(false, "eq");
         break;
@@ -847,6 +856,10 @@ bool Recompiler::Recompile(
 
     case PPC_INST_DCBF:
         // no op
+        break;
+
+    case PPC_INST_DCBST:
+        // no op: data cache store, no effect on a host with coherent caches
         break;
 
     case PPC_INST_DCBT:
@@ -1028,6 +1041,12 @@ bool Recompiler::Recompile(
     case PPC_INST_FRES:
         printSetFlushMode(false);
         println("\t{}.f64 = float(1.0 / {}.f64);", f(insn.operands[0]), f(insn.operands[1]));
+        break;
+
+    case PPC_INST_FRSQRTE:
+        // Reciprocal square root estimate; the exact value is within the estimate's error bound.
+        printSetFlushMode(false);
+        println("\t{}.f64 = 1.0 / sqrt({}.f64);", f(insn.operands[0]), f(insn.operands[1]));
         break;
 
     case PPC_INST_FRSP:
@@ -2223,6 +2242,7 @@ bool Recompiler::Recompile(
         break;
 
     case PPC_INST_VSLO:
+    case PPC_INST_VSLO128:
         // Shift left by octet: sh = vB[121:124] (bits 3..6 of PPC byte 15, which is
         // host byte 0 after reversal). PPC "left" (toward byte 0) is toward higher
         // host byte indices.
