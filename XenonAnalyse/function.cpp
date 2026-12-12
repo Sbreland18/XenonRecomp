@@ -268,6 +268,26 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
                 continue;
             }
 
+            // Unoptimised code (Condemned 2's zlib, switch epilogues) puts an unreachable
+            // `b <exit>` after each block. A gap made only of unconditional, non-linking,
+            // relative branches is dead code inside the function, not its end: cover it so the
+            // blocks after it are kept.
+            {
+                const size_t gapBegin = blocks[i].base + blocks[i].size;
+                const size_t gapEnd = blocks[i + 1].base;
+                bool deadBranches = (gapEnd - gapBegin) % 4 == 0 && gapEnd <= size;
+                for (size_t off = gapBegin; deadBranches && off < gapEnd; off += 4)
+                {
+                    const uint32_t gapInsn = ByteSwap(dataStart[off / sizeof(*dataStart)]);
+                    deadBranches = PPC_OP(gapInsn) == PPC_OP_B && !PPC_BL(gapInsn) && !PPC_BA(gapInsn);
+                }
+                if (deadBranches)
+                {
+                    blocks[i].size = gapEnd - blocks[i].base;
+                    continue;
+                }
+            }
+
             discontinuity = i + 1;
             break;
         }
