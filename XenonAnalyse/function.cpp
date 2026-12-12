@@ -284,7 +284,16 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
                 // A short gap (at most two instructions, e.g. an unreachable `li r3,0` before a
                 // shared `blr`) is also dead when an unconditional branch earlier in the
                 // function jumps over it to the block that follows.
-                if (!deadBranches && gapEnd - gapBegin <= 8 && gapEnd <= size)
+                // The gap itself must hold no branch: a gap ending in `b` is a separate entry
+                // point (Condemned 2's paired this-adjust thunks `addi r3,r3,-N; b f`, reached
+                // only through vtables), not dead code.
+                bool gapHasBranch = false;
+                for (size_t off = gapBegin; off < gapEnd && gapEnd <= size; off += 4)
+                {
+                    const uint32_t gapOp = PPC_OP(ByteSwap(dataStart[off / sizeof(*dataStart)]));
+                    gapHasBranch |= gapOp == PPC_OP_B || gapOp == PPC_OP_BC || gapOp == PPC_OP_CTR;
+                }
+                if (!deadBranches && !gapHasBranch && gapEnd - gapBegin <= 8 && gapEnd <= size)
                 {
                     for (size_t off = 0; off < gapBegin; off += 4)
                     {
