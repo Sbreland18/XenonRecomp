@@ -126,7 +126,10 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
             }
 
             size_t rBlock = fn.SearchBlock(base + rBase);
-            if (rBlock == -1)
+            // A conditional branch below base leaves the function (as the unconditional b
+            // path treats it). SearchBlock never finds an address below base, so following it
+            // pushed the same block forever (Condemned 2: bgt at 0x8255A894 from 0x8255A948).
+            if (rBlock == -1 && branchDest >= base)
             {
                 blocks.emplace_back(branchDest - base, 0);
                 rBlock = blocks.size() - 1;
@@ -225,7 +228,7 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
                     {
                         // right block's just going to return
                         const size_t lBase = (addr - base) + 4;
-                        size_t lBlock = fn.SearchBlock(lBase);
+                        size_t lBlock = fn.SearchBlock(base + lBase); // SearchBlock takes an address
                         if (lBlock == -1)
                         {
                             blocks.emplace_back(lBase, 0);
