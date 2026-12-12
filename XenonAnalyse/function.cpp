@@ -281,6 +281,22 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
                     const uint32_t gapInsn = ByteSwap(dataStart[off / sizeof(*dataStart)]);
                     deadBranches = PPC_OP(gapInsn) == PPC_OP_B && !PPC_BL(gapInsn) && !PPC_BA(gapInsn);
                 }
+                // A short gap (at most two instructions, e.g. an unreachable `li r3,0` before a
+                // shared `blr`) is also dead when an unconditional branch earlier in the
+                // function jumps over it to the block that follows.
+                if (!deadBranches && gapEnd - gapBegin <= 8 && gapEnd <= size)
+                {
+                    for (size_t off = 0; off < gapBegin; off += 4)
+                    {
+                        const uint32_t prior = ByteSwap(dataStart[off / sizeof(*dataStart)]);
+                        if (PPC_OP(prior) == PPC_OP_B && !PPC_BL(prior) && !PPC_BA(prior) &&
+                            off + int32_t(PPC_BI(prior)) == gapEnd)
+                        {
+                            deadBranches = true;
+                            break;
+                        }
+                    }
+                }
                 if (deadBranches)
                 {
                     blocks[i].size = gapEnd - blocks[i].base;
