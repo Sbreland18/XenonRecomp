@@ -634,7 +634,12 @@ bool Recompiler::Recompile(
     case PPC_INST_BCTR:
         if (switchTable != config.switchTables.end())
         {
-            println("\tswitch ({}.u64) {{", r(switchTable->second.r));
+            // Index with the low 32 bits: the title bounds-checks it with a 32-bit cmplwi and the
+            // table load uses a 32-bit effective address, but 64-bit results (rlwinm's
+            // rotl64(x | x << 32) mask, addi, extsw) can leave the upper half set. Switching on
+            // u64 then makes the default case (__builtin_unreachable) reachable, and clang's
+            // unchecked jump table goes off the end (Condemned 2, sub_8222F860 at 0x8222F88C).
+            println("\tswitch ({}.u32) {{", r(switchTable->second.r));
 
             for (size_t i = 0; i < switchTable->second.labels.size(); i++)
             {
