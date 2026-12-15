@@ -700,4 +700,10 @@ inline uint64_t __rdtsc()
 #   error "Missing implementation for __rdtsc()"
 #endif
 
+// mftb. A runtime may define its own timebase (e.g. scaled to the console's 50 MHz) by
+// redefining this after including this header.
+#ifndef PPC_QUERY_TIMEBASE
+#define PPC_QUERY_TIMEBASE() __rdtsc()
+#endif
+
 #endif
