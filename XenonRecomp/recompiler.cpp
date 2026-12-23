@@ -751,7 +751,8 @@ bool Recompiler::Recompile(
         break;
 
     case PPC_INST_BLRL:
-        println("__builtin_debugtrap();");
+        fmt::println("Unsupported instruction form at 0x{:X}: blrl", base);
+        println("\t__builtin_debugtrap();");
         break;
 
     case PPC_INST_BLT:
@@ -1967,7 +1968,21 @@ bool Recompiler::Recompile(
 
     case PPC_INST_VCMPBFP:
     case PPC_INST_VCMPBFP128:
-        println("\t__builtin_debugtrap();");
+        // Bounds compare, per word: bit 0 (the sign bit) set when !(vA <= vB), bit 1 when
+        // !(vA >= -vB), the rest 0; a NaN sets both. The record form sets CR6[EQ] when every
+        // element is within bounds and clears the other three bits.
+        // Written as "and not": SIMDe's cmpnle / cmpnge can be the opposite compare, false for a NaN.
+        printSetFlushMode(true);
+        println("\tsimde_mm_store_ps({}.f32, simde_mm_or_ps(simde_mm_andnot_ps(simde_mm_cmple_ps(simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32)), simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))), "
+            "simde_mm_andnot_ps(simde_mm_cmpge_ps(simde_mm_load_ps({}.f32), simde_mm_xor_ps(simde_mm_load_ps({}.f32), simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))))), simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x40000000))))));",
+            v(insn.operands[0]), v(insn.operands[1]), v(insn.operands[2]), v(insn.operands[1]), v(insn.operands[2]));
+        if (strchr(insn.opcode->name, '.'))
+        {
+            println("\t{}.lt = 0;", cr(6));
+            println("\t{}.gt = 0;", cr(6));
+            println("\t{0}.eq = ({1}.u32[0] | {1}.u32[1] | {1}.u32[2] | {1}.u32[3]) == 0;", cr(6), v(insn.operands[0]));
+            println("\t{}.so = 0;", cr(6));
+        }
         break;
 
     case PPC_INST_VCMPEQFP:
@@ -2182,29 +2197,58 @@ bool Recompiler::Recompile(
             println("\t{}.u32[{}] = {}.u32;", v(insn.operands[0]), insn.operands[4], temp());
             break;
 
-        case 5: // float16_4
-            if (insn.operands[3] != 2 || insn.operands[4] > 2)
-                fmt::println("Unexpected float16_4 pack instruction at {:X}", base);
+        case 3: // float16_2: x and y into the word the shift selects (3 = x)
+        case 5: // float16_4: x to w into the doubleword the shift selects (2 = x and y)
+        {
+            const bool two = insn.operands[2] == 3;
+            const size_t count = two ? 2 : 4;
+            if (insn.operands[3] != (two ? 1 : 2) || insn.operands[4] > (two ? 3 : 2))
+                fmt::println("Unsupported instruction form at 0x{:X}: vpkd3d128 type {} pack {} shift {}", base, insn.operands[2], insn.operands[3], insn.operands[4]);
 
+            // Collected in the temporary's upper half (its first byte is scratch) and stored at
+            // the end: the destination is often the source register, whose elements are still to
+            // be read while the first results are written.
+            for (size_t i = 0; i < count; i++)
+            {
+                const size_t src = i + (4 - count);
+                // Strip sign from source
+                println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", temp(), v(insn.operands[1]), src);
+                // If |source| is > 65504, clamp output to 0x7FFF, else save 8 exponent bits
+                println("\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : (({2}.u32[{3}]&0x7f800000)>>23);", vTemp(), temp(), v(insn.operands[1]), src);
+                // If 8 exponent bits were saved, it can only be 0x8E at most
+                // If saved, save first 10 bits of mantissa
+                println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", temp(), vTemp(), v(insn.operands[1]), src);
+                // If saved and > 127-15, exponent is converted from 8 to 5-bit by subtracting 0x70
+                // If saved but not > 127-15, clamp exponent at 0, add 0x400 to mantissa and shift right by (0x71-exponent)
+                // If right shift is greater than 31 bits, manually clamp mantissa to 0 or else the output of the shift will be wrong
+                println("\t{0}.u16[{1}] = {0}.u8[0] != 0xFF ? ({0}.u8[0] > 0x70 ? ((({0}.u8[0]-0x70)<<10)+{2}.u16) : (0x71-{0}.u8[0] > 31 ? 0x0 : ((0x400+{2}.u16)>>(0x71-{0}.u8[0])))) : 0x7FFF;", vTemp(), 4 + i, temp());
+                // Add back original sign
+                println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", vTemp(), 4 + i, v(insn.operands[1]), src);
+            }
+            for (size_t i = 0; i < count; i++)
+                println("\t{}.u16[{}] = {}.u16[{}];", v(insn.operands[0]), i + (2 * insn.operands[4]), vTemp(), 4 + i);
+            break;
+        }
+
+        case 4: // normshort4: x to w into the doubleword the shift selects (2 = x and y)
+            if (insn.operands[3] != 2 || insn.operands[4] > 2)
+                fmt::println("Unsupported instruction form at 0x{:X}: vpkd3d128 type {} pack {} shift {}", base, insn.operands[2], insn.operands[3], insn.operands[4]);
+
+            // The source holds 3.0 + n * 2^-22, so n is the low half of its bits, saturated to
+            // +-32767 (a NaN gives the minimum). Collected in the temporary first, as above.
+            println("\t{}.u32[0] = 0x403F8001;", vTemp());
+            println("\t{}.u32[1] = 0x40407FFF;", vTemp());
             for (size_t i = 0; i < 4; i++)
             {
-        		// Strip sign from source
-        		println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", temp(), v(insn.operands[1]), i);
-        		// If |source| is > 65504, clamp output to 0x7FFF, else save 8 exponent bits 
-        		println("\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : (({2}.u32[{3}]&0x7f800000)>>23);", vTemp(), temp(), v(insn.operands[1]), i);
-        		// If 8 exponent bits were saved, it can only be 0x8E at most
-        		// If saved, save first 10 bits of mantissa
-        		println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", temp(), vTemp(), v(insn.operands[1]), i);
-        		// If saved and > 127-15, exponent is converted from 8 to 5-bit by subtracting 0x70
-        		// If saved but not > 127-15, clamp exponent at 0, add 0x400 to mantissa and shift right by (0x71-exponent)
-        		// If right shift is greater than 31 bits, manually clamp mantissa to 0 or else the output of the shift will be wrong
-        		println("\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? ((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : ((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;", v(insn.operands[0]), i+(2*insn.operands[4]), vTemp(), temp());
-        		// Add back original sign
-        		println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", v(insn.operands[0]), i+(2*insn.operands[4]), v(insn.operands[1]), i);
+                println("\t{0}.f32 = !({1}.f32[{2}] > {3}.f32[0]) ? {3}.f32[0] : ({1}.f32[{2}] > {3}.f32[1] ? {3}.f32[1] : {1}.f32[{2}]);", temp(), v(insn.operands[1]), i, vTemp());
+                println("\t{}.u16[{}] = uint16_t({}.u32);", vTemp(), 4 + i, temp());
             }
+            for (size_t i = 0; i < 4; i++)
+                println("\t{}.u16[{}] = {}.u16[{}];", v(insn.operands[0]), i + (2 * insn.operands[4]), vTemp(), 4 + i);
             break;
 
         default:
+            fmt::println("Unsupported instruction form at 0x{:X}: vpkd3d128 type {}", base, insn.operands[2]);
             println("\t__builtin_debugtrap();");
             break;
         }
@@ -2462,7 +2506,23 @@ bool Recompiler::Recompile(
             println("\t{} = {};", v(insn.operands[0]), vTemp());
             break;
 
+        case 3: // float16_2: x and y from the last word, z = 0, w = 1
+            // The Xenos half has no infinities or NaNs: exponent 31 is one more power of two,
+            // the counterpart of the packs above, which saturate to 0x7FFF.
+            for (size_t i = 0; i < 2; i++)
+            {
+                println("\t{}.u32 = {}.u16[{}];", temp(), v(insn.operands[1]), 1 - i);
+                println("\t{0}.f32[{1}] = float({2}.u32 & 0x3FF) * (1.0f / 16777216.0f);", vTemp(), 3 - i, temp());
+                println("\tif (({0}.u32 & 0x7C00) != 0) {1}.u32[{2}] = (({0}.u32 & 0x7FFF) << 13) + 0x38000000;", temp(), vTemp(), 3 - i);
+                println("\t{0}.u32[{1}] |= ({2}.u32 & 0x8000) << 16;", vTemp(), 3 - i, temp());
+            }
+            println("\t{}.f32[1] = 0.0f;", vTemp());
+            println("\t{}.f32[0] = 1.0f;", vTemp());
+            println("\t{} = {};", v(insn.operands[0]), vTemp());
+            break;
+
         default:
+            fmt::println("Unsupported instruction form at 0x{:X}: vupkd3d128 type {}", base, insn.operands[2] >> 2);
             println("\t__builtin_debugtrap();");
             break;
         }
