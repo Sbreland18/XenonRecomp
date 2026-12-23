@@ -2218,6 +2218,7 @@ bool Recompiler::Recompile(
         break;
 
     case PPC_INST_VPKSWSS:
+    case PPC_INST_VPKSWSS128:
         println("\tsimde_mm_store_si128((simde__m128i*){}.s16, simde_mm_packs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), simde_mm_load_si128((simde__m128i*){}.s32)));", v(insn.operands[0]), v(insn.operands[2]), v(insn.operands[1]));
         break;
 
