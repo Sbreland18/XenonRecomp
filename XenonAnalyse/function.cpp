@@ -117,7 +117,9 @@ Function Function::Analyze(const void* code, size_t size, size_t base, const Jum
 
             if (lBlock == -1)
             {
-                blocks.emplace_back(lBase, 0).projectedSize = rBase - lBase;
+                // A branch to the next instruction (`bne +4` after a chain of bdzf) has no false
+                // path to bound: both ways continue here, so the block runs on as usual.
+                blocks.emplace_back(lBase, 0).projectedSize = rBase == lBase ? size_t(-1) : rBase - lBase;
                 lBlock = blocks.size() - 1;
 
                 // push this first, this gets overriden by the true case as it'd be further away

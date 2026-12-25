@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <iterator>
 #include <file.h>
@@ -21,155 +22,251 @@ struct SwitchTable
     uint32_t type{};
 };
 
-void ReadTable(Image& image, SwitchTable& table)
+// A table jump, found by following the register that `mtctr` loads back to its definitions, not by
+// the order of its instructions: compilers schedule them differently (lis/addi/rlwinm/lwzx, or
+// lis/rlwinm/addi/lwzx with nops in between) and reuse r12 for both halves of the address.
+//   absolute:     ctr = table[index]                       (lwzx of index << 2)
+//   computed:     ctr = base + (byte table[index] << n)    (rlwinm of lbzx)
+//   byte offset:  ctr = base + byte table[index]           (lbzx)
+//   short offset: ctr = base + halfword table[index]       (lhzx of index << 1)
+struct JumpScanner
 {
-    uint32_t pOffset;
-    ppc_insn insn;
-    auto* code = (uint32_t*)image.Find(table.base);
-    ppc::Disassemble(code, table.base, insn);
-    pOffset = insn.operands[1] << 16;
+    static constexpr size_t MaxDistance = 32; // instructions from the jump back to a definition
+    static constexpr size_t MaxBoundDistance = 32;
 
-    ppc::Disassemble(code + 1, table.base + 4, insn);
-    pOffset += insn.operands[2];
+    const uint32_t* code;
+    size_t count;
+    size_t address;
+    size_t first = 0; // the earliest instruction of the sequence
 
-    if (table.type == SWITCH_ABSOLUTE)
+    uint32_t Word(size_t i) const { return ByteSwap(code[i]); }
+    static uint32_t Op(uint32_t w) { return w >> 26; }
+    static uint32_t Xop(uint32_t w) { return (w >> 1) & 0x3FF; }
+    static uint32_t D(uint32_t w) { return (w >> 21) & 31; }
+    static uint32_t A(uint32_t w) { return (w >> 16) & 31; }
+    static uint32_t B(uint32_t w) { return (w >> 11) & 31; }
+
+    static bool IsBranch(uint32_t w)
     {
-        const auto* offsets = (be<uint32_t>*)image.Find(pOffset);
-        for (size_t i = 0; i < table.labels.size(); i++)
-        {
-            table.labels[i] = offsets[i];
-        }
+        return Op(w) == 16 || Op(w) == 18 || (Op(w) == 19 && (Xop(w) == 16 || Xop(w) == 528));
     }
-    else if (table.type == SWITCH_COMPUTED)
+
+    // The general register an instruction writes, or -1. Only the forms that can sit in a jump
+    // sequence matter; anything else that names the register ends the search in Definition().
+    static int Target(uint32_t w)
     {
-        uint32_t base;
-        uint32_t shift;
-        const auto* offsets = (uint8_t*)image.Find(pOffset);
-
-        ppc::Disassemble(code + 4, table.base + 0x10, insn);
-        base = insn.operands[1] << 16;
-
-        ppc::Disassemble(code + 5, table.base + 0x14, insn);
-        base += insn.operands[2];
-
-        ppc::Disassemble(code + 3, table.base + 0x0C, insn);
-        shift = insn.operands[2];
-
-        for (size_t i = 0; i < table.labels.size(); i++)
+        switch (Op(w))
         {
-            table.labels[i] = base + (offsets[i] << shift);
-        }
-    }
-    else if (table.type == SWITCH_BYTEOFFSET || table.type == SWITCH_SHORTOFFSET)
-    {
-        if (table.type == SWITCH_BYTEOFFSET)
-        {
-            const auto* offsets = (uint8_t*)image.Find(pOffset);
-            uint32_t base;
-
-            ppc::Disassemble(code + 3, table.base + 0x0C, insn);
-            base = insn.operands[1] << 16;
-
-            ppc::Disassemble(code + 4, table.base + 0x10, insn);
-            base += insn.operands[2];
-
-            for (size_t i = 0; i < table.labels.size(); i++)
+        case 7: case 8: case 12: case 13: case 14: case 15: // mulli, subfic, addic(.), addi, addis
+        case 32: case 33: case 34: case 35: case 40: case 41: case 42: case 43: case 58:
+            return D(w);
+        case 20: case 21: case 23: case 24: case 25: case 26: case 27: case 28: case 29: case 30:
+            return w == 0x60000000 ? -1 : int(A(w));
+        case 31:
+            switch (Xop(w))
             {
-                table.labels[i] = base + offsets[i];
+            case 0: case 4: case 32: case 467: case 144: // compares, traps, mtspr, mtcrf
+            case 149: case 151: case 183: case 181: case 215: case 247: case 407: case 439: case 662: case 918: // stores
+            case 535: case 567: case 599: case 631: case 663: case 695: case 727: case 759: case 983: // floating point
+                return -1;
+            case 24: case 26: case 27: case 28: case 58: case 60: case 124: case 284: case 316: case 412: case 444: case 476:
+            case 536: case 539: case 792: case 794: case 824: case 826: case 827: case 922: case 954: case 986: // rA forms
+                return A(w);
+            default:
+                return D(w);
             }
         }
-        else if (table.type == SWITCH_SHORTOFFSET)
+        return -1;
+    }
+
+    // Index of the instruction before `at` that sets `reg`, within the block that ends in the jump.
+    bool Definition(uint32_t reg, size_t at, size_t& found)
+    {
+        for (size_t i = at; i-- > 0 && at - i <= MaxDistance;)
         {
-            const auto* offsets = (be<uint16_t>*)image.Find(pOffset);
-            uint32_t base;
-
-            ppc::Disassemble(code + 4, table.base + 0x10, insn);
-            base = insn.operands[1] << 16;
-
-            ppc::Disassemble(code + 5, table.base + 0x14, insn);
-            base += insn.operands[2];
-
-            for (size_t i = 0; i < table.labels.size(); i++)
+            const uint32_t w = Word(i);
+            if (IsBranch(w))
+                return false;
+            if (Target(w) == int(reg))
             {
-                table.labels[i] = base + offsets[i];
+                found = i;
+                first = (std::min)(first, i); // windows.h defines a min macro
+                return true;
             }
         }
+        return false;
     }
-    else
-    {
-        assert(false);
-    }
-}
 
-void ScanTable(const uint32_t* code, size_t base, SwitchTable& table)
+    // `reg` as a constant made by lis + addi.
+    bool Constant(uint32_t reg, size_t at, uint32_t& value)
+    {
+        size_t i, j;
+        if (!Definition(reg, at, i) || Op(Word(i)) != 14 || A(Word(i)) == 0)
+            return false;
+        const uint32_t addi = Word(i);
+        if (!Definition(A(addi), i, j) || Op(Word(j)) != 15 || A(Word(j)) != 0)
+            return false;
+        value = (Word(j) << 16) + uint32_t(int32_t(int16_t(addi)));
+        return true;
+    }
+
+    // `reg` as rlwinm rA,rS,shift,x,31-shift: returns rS and the shift. The whole register is
+    // shifted for a 32-bit index; a narrower mask (extracted bits) is not a plain index.
+    bool Shifted(uint32_t reg, size_t at, uint32_t& source, uint32_t& shift, size_t& i)
+    {
+        if (!Definition(reg, at, i) || Op(Word(i)) != 21)
+            return false;
+        const uint32_t w = Word(i);
+        shift = B(w);
+        source = D(w);
+        return ((w >> 1) & 31) == 31 - shift;
+    }
+
+    struct Jump
+    {
+        uint32_t type, table, base, shift, index;
+    };
+
+    // One operand is the constant table address, the other the scaled index.
+    bool Load(uint32_t w, size_t at, uint32_t scale, uint32_t& table, uint32_t& index)
+    {
+        for (const auto& [a, b] : { std::pair(A(w), B(w)), std::pair(B(w), A(w)) })
+        {
+            const size_t saved = first;
+            uint32_t shift = 0;
+            size_t i;
+            if (Constant(a, at, table))
+            {
+                if (scale == 0)
+                {
+                    index = b;
+                    return true;
+                }
+                if (Shifted(b, at, index, shift, i) && shift == scale)
+                    return true;
+            }
+            first = saved;
+        }
+        return false;
+    }
+
+    bool Match(size_t bctr, Jump& jump)
+    {
+        first = bctr;
+        size_t mtctr = bctr;
+        do
+        {
+            if (mtctr == 0 || bctr - mtctr > 8 || IsBranch(Word(mtctr - 1)))
+                return false;
+            mtctr--;
+        } while (Op(Word(mtctr)) != 31 || Xop(Word(mtctr)) != 467 || (Word(mtctr) & 0x1FF800) != 0x090000);
+
+        size_t i;
+        if (!Definition(D(Word(mtctr)), mtctr, i))
+            return false;
+        uint32_t w = Word(i);
+        if (Op(w) != 31)
+            return false;
+        jump = {};
+        if (Xop(w) == 23) // lwzx
+        {
+            jump.type = SWITCH_ABSOLUTE;
+            return Load(w, i, 2, jump.table, jump.index);
+        }
+        if (Xop(w) != 266) // add
+            return false;
+        for (const auto& [a, b] : { std::pair(A(w), B(w)), std::pair(B(w), A(w)) })
+        {
+            const size_t saved = first;
+            size_t load;
+            if (Constant(a, i, jump.base) && Definition(b, i, load))
+            {
+                jump.type = SWITCH_BYTEOFFSET;
+                if (Op(Word(load)) == 21)
+                {
+                    uint32_t source;
+                    if (!Shifted(b, i, source, jump.shift, load) || !Definition(source, load, load))
+                        return false;
+                    jump.type = SWITCH_COMPUTED;
+                }
+                w = Word(load);
+                if (Op(w) == 31 && Xop(w) == 87) // lbzx
+                    return Load(w, load, 0, jump.table, jump.index);
+                if (Op(w) == 31 && Xop(w) == 279 && jump.type == SWITCH_BYTEOFFSET) // lhzx
+                {
+                    jump.type = SWITCH_SHORTOFFSET;
+                    return Load(w, load, 1, jump.table, jump.index);
+                }
+                return false;
+            }
+            first = saved;
+        }
+        return false;
+    }
+
+    // The number of cases, from the unsigned compare that guards the jump: cmplwi crN,index,K with
+    // bgt / ble (K + 1 cases) or bge / blt (K cases) on the same condition register field. The compare may
+    // name the register that the index was copied from (`mr`).
+    bool Bound(const Jump& jump, size_t bctr, size_t& cases, size_t& defaultLabel)
+    {
+        int cr = -1;
+        bool inclusive = false;
+        const uint32_t index = jump.index;
+        int copied = -1; // the register the index was copied from; the copy can sit before the compare
+        for (size_t i = bctr; i-- > 0 && bctr - i <= MaxBoundDistance;)
+        {
+            const uint32_t w = Word(i);
+            if (Target(w) != int(index))
+                continue;
+            if (Op(w) == 31 && Xop(w) == 444 && D(w) == B(w))
+                copied = D(w);
+            break;
+        }
+        for (size_t i = bctr; i-- > 0 && bctr - i <= MaxBoundDistance;)
+        {
+            const uint32_t w = Word(i);
+            if (cr < 0 && (Op(w) == 16 || (Op(w) == 19 && Xop(w) == 16)))
+            {
+                const uint32_t bo = D(w), bi = A(w);
+                if ((bi & 3) > 1 || ((bo & 0x1C) != 12 && (bo & 0x1C) != 4))
+                    continue;
+                cr = int(bi >> 2);
+                inclusive = (bi & 3) == 1;
+                if (Op(w) == 16)
+                    defaultLabel = ((w & 2) ? 0 : address + i * 4) + int32_t(int16_t(w & 0xFFFC));
+            }
+            else if (cr >= 0 && Op(w) == 10 && ((w >> 21) & 1) == 0 && (w >> 23 & 7) == uint32_t(cr) && (A(w) == index || int(A(w)) == copied))
+            {
+                cases = (w & 0xFFFF) + (inclusive ? 1 : 0);
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+bool ReadTable(Image& image, const JumpScanner::Jump& jump, SwitchTable& table)
 {
-    ppc_insn insn;
-    uint32_t cr{ (uint32_t)-1 };
-    for (int i = 0; i < 32; i++)
+    for (size_t i = 0; i < table.labels.size(); i++)
     {
-        ppc::Disassemble(&code[-i], base - (4 * i), insn);
-        if (insn.opcode == nullptr)
+        const size_t width = jump.type == SWITCH_ABSOLUTE ? 4 : jump.type == SWITCH_SHORTOFFSET ? 2 : 1;
+        const auto* entry = image.Find(jump.table + i * width);
+        if (entry == nullptr)
+            return false;
+        switch (jump.type)
         {
-            continue;
-        }
-
-        if (cr == -1 && (insn.opcode->id == PPC_INST_BGT || insn.opcode->id == PPC_INST_BGTLR || insn.opcode->id == PPC_INST_BLE || insn.opcode->id == PPC_INST_BLELR))
-        {
-            cr = insn.operands[0];
-            if (insn.opcode->operands[1] != 0)
-            {
-                table.defaultLabel = insn.operands[1];
-            }
-        }
-        else if (cr != -1)
-        {
-            if (insn.opcode->id == PPC_INST_CMPLWI && insn.operands[0] == cr)
-            {
-                table.r = insn.operands[1];
-                table.labels.resize(insn.operands[2] + 1);
-                table.base = base;
-                break;
-            }
+        case SWITCH_ABSOLUTE:
+            table.labels[i] = *(const be<uint32_t>*)entry;
+            break;
+        case SWITCH_SHORTOFFSET:
+            table.labels[i] = jump.base + *(const be<uint16_t>*)entry;
+            break;
+        default:
+            table.labels[i] = jump.base + (uint32_t(*(const uint8_t*)entry) << jump.shift);
+            break;
         }
     }
-}
-
-void MakeMask(const uint32_t* instructions, size_t count)
-{
-    ppc_insn insn;
-    for (size_t i = 0; i < count; i++)
-    {
-        ppc::Disassemble(&instructions[i], 0, insn);
-        fmt::println("0x{:X}, // {}", ByteSwap(insn.opcode->opcode | (insn.instruction & insn.opcode->mask)), insn.opcode->name);
-    }
-}
-
-void* SearchMask(const void* source, const uint32_t* compare, size_t compareCount, size_t size)
-{
-    assert(size % 4 == 0);
-    uint32_t* src = (uint32_t*)source;
-    size_t count = size / 4;
-    ppc_insn insn;
-
-    for (size_t i = 0; i < count; i++)
-    {
-        size_t c = 0;
-        for (c = 0; c < compareCount; c++)
-        {
-            ppc::Disassemble(&src[i + c], 0, insn);
-            if (insn.opcode == nullptr || insn.opcode->id != compare[c])
-            {
-                break;
-            }
-        }
-
-        if (c == compareCount)
-        {
-            return &src[i];
-        }
-    }
-
-    return nullptr;
+    return true;
 }
 
 static std::string out;
@@ -212,98 +309,67 @@ int main(int argc, char** argv)
 
     println("# Generated by XenonAnalyse");
 
-    auto scanPattern = [&](uint32_t* pattern, size_t count, size_t type)
+    size_t unresolved = 0;
+    for (const auto& section : image.sections)
+    {
+        if (!(section.flags & SectionFlags_Code))
+            continue;
+        JumpScanner scanner{ (const uint32_t*)section.data, section.size / 4, section.base };
+        for (size_t i = 0; i < scanner.count; i++)
         {
-            for (const auto& section : image.sections)
+            JumpScanner::Jump jump;
+            if (scanner.Word(i) != 0x4E800420 || !scanner.Match(i, jump)) // bctr
+                continue;
+            SwitchTable table{};
+            size_t cases = 0;
+            const size_t bctr = section.base + i * 4;
+            if (!scanner.Bound(jump, i, cases, table.defaultLabel))
             {
-                if (!(section.flags & SectionFlags_Code))
+                // Without a compare nearby: a table right after its jump ends where the first
+                // case's code starts. Cases before the table (loops) do not limit it.
+                if (jump.type == SWITCH_ABSOLUTE && jump.table == bctr + 4)
                 {
-                    continue;
-                }
-
-                size_t base = section.base;
-                uint8_t* data = section.data;
-                uint8_t* dataStart = section.data;
-                uint8_t* dataEnd = section.data + section.size;
-                while (data < dataEnd && data != nullptr)
-                {
-                    data = (uint8_t*)SearchMask(data, pattern, count, dataEnd - data);
-
-                    if (data != nullptr)
+                    size_t end = ~size_t(0);
+                    for (; i + 1 + cases < scanner.count && bctr + 4 + cases * 4 < end; cases++)
                     {
-                        SwitchTable table{};
-                        table.type = type;
-                        ScanTable((uint32_t*)data, base + (data - dataStart), table);
-
-                        // fmt::println("{:X} ; jmptable - {}", base + (data - dataStart), table.labels.size());
-                        if (table.base != 0)
-                        {
-                            ReadTable(image, table);
-                            printTable(table);
-                            switches.emplace_back(std::move(table));
-                        }
-
-                        data += 4;
+                        const size_t label = scanner.Word(i + 1 + cases);
+                        if (label > bctr)
+                            end = (std::min)(end, label);
                     }
-                    continue;
                 }
             }
-        };
+            if (cases == 0)
+            {
+                println("# REVIEW: table jump at 0x{:X} (table 0x{:X}, r{}) without a bounds check nearby", bctr, jump.table, jump.index);
+                fmt::println("REVIEW: table jump at {:X} (table {:X}, r{}) without a bounds check nearby", bctr, jump.table, jump.index);
+                unresolved++;
+                continue;
+            }
+            table.type = jump.type;
+            table.r = jump.index;
+            table.base = section.base + scanner.first * 4;
+            table.labels.resize(cases);
+            if (!ReadTable(image, jump, table))
+            {
+                fmt::println("REVIEW: table {:X} of the jump at {:X} runs out of the image", jump.table, bctr);
+                unresolved++;
+                continue;
+            }
+            switches.emplace_back(std::move(table));
+        }
+    }
 
-    uint32_t absoluteSwitch[] =
+    const char* const names[] = { "ABSOLUTE", "COMPUTED", "OFFSETED", "SHORT OFFSETED" };
+    for (uint32_t type = SWITCH_ABSOLUTE; type <= SWITCH_SHORTOFFSET; type++)
     {
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_RLWINM,
-        PPC_INST_LWZX,
-        PPC_INST_MTCTR,
-        PPC_INST_BCTR,
-    };
-
-    uint32_t computedSwitch[] =
-    {
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_LBZX,
-        PPC_INST_RLWINM,
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_ADD,
-        PPC_INST_MTCTR,
-    };
-
-    uint32_t offsetSwitch[] =
-    {
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_LBZX,
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_ADD,
-        PPC_INST_MTCTR,
-    };
-
-    uint32_t wordOffsetSwitch[] =
-    {
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_RLWINM,
-        PPC_INST_LHZX,
-        PPC_INST_LIS,
-        PPC_INST_ADDI,
-        PPC_INST_ADD,
-        PPC_INST_MTCTR,
-    };
-
-    println("# ---- ABSOLUTE JUMPTABLE ----");
-    scanPattern(absoluteSwitch, std::size(absoluteSwitch), SWITCH_ABSOLUTE);
-
-    println("# ---- COMPUTED JUMPTABLE ----");
-    scanPattern(computedSwitch, std::size(computedSwitch), SWITCH_COMPUTED);
-
-    println("# ---- OFFSETED JUMPTABLE ----");
-    scanPattern(offsetSwitch, std::size(offsetSwitch), SWITCH_BYTEOFFSET);
-    scanPattern(wordOffsetSwitch, std::size(wordOffsetSwitch), SWITCH_SHORTOFFSET);
+        println("# ---- {} JUMPTABLE ----", names[type]);
+        for (const auto& table : switches)
+        {
+            if (table.type == type)
+                printTable(table);
+        }
+    }
+    fmt::println("{} jump tables, {} to review", switches.size(), unresolved);
 
     std::ofstream f(argv[2]);
     f.write(out.data(), out.size());
